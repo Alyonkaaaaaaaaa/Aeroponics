@@ -1,0 +1,355 @@
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SH110X.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Preferences.h>
+
+// ---------- Прототипы ----------
+void    handleRoot();
+void    handleData();
+void    handleSet();
+float   readPH();
+void    updateDisplay();
+
+// ================= НАСТРОЙКИ =================
+const char* ssid     = "Redmi Note 10S";
+const char* password = "helpusplease";
+
+// ---------- Пины ----------
+const int PUMP_PIN      = 25;
+const int SensorDataPin = 18;
+const int PH_PIN        = 34;   // ADC1 (только ADC1 работает с Wi-Fi)
+
+// ---------- pH-калибровка ----------
+// Измерьте напряжение на выводе Po при погружении в буферный раствор:
+const float PH_NEUTRAL_VOLTAGE = 2.50f; // U при pH = 7
+const float PH_VOLT_PER_UNIT   = 0.18f; // В на единицу pH (типично)
+
+// ---------- Интервалы ----------
+const unsigned long DISPLAY_INTERVAL = 5000UL;
+const unsigned long TEMP_INTERVAL    = 5000UL;
+const unsigned long TEMP_CONV_TIME   = 800UL;   // время конверсии DS18B20
+
+// ---------- Объекты ----------
+OneWire oneWire(SensorDataPin);
+DallasTemperature sensors(&oneWire);
+Adafruit_SH1106G display = Adafruit_SH1106G(128, 64, &Wire, -1);
+WebServer server(80);
+Preferences prefs;
+
+// ---------- Состояние ----------
+bool pumpOn = false;
+unsigned long lastPumpOn = 0;
+unsigned long pumpOnTime  = 5000UL;      // регулируется через сайт
+unsigned long pumpPeriod  = 180000UL;    // регулируется через сайт
+
+// Неблокирующее чтение температуры
+bool tempPending = false;
+unsigned long lastTempRequest = 0;
+
+// Текущие значения
+float currentTemp = DEVICE_DISCONNECTED_C;
+float currentPH   = 7.0f;
+
+unsigned long lastDisplay = 0;
+
+// ============== HTML-СТРАНИЦА (PROGMEM) ==============
+const char INDEX_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESP32 Monitor</title>
+<style>
+  body{font-family:system-ui,sans-serif;max-width:640px;margin:20px auto;padding:0 15px;background:#eef2f5;color:#222}
+  h1{font-size:1.4em;margin-top:0}
+  h2{font-size:1.1em;margin-top:0;color:#444}
+  .card{background:#fff;border-radius:10px;padding:18px 20px;margin:14px 0;box-shadow:0 2px 6px rgba(0,0,0,.08)}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  .label{color:#6b7785;font-size:.8em;text-transform:uppercase;letter-spacing:.5px}
+  .value{font-size:2.2em;font-weight:700;color:#1565c0;line-height:1.1}
+  .value.small{font-size:1.6em}
+  .row{display:flex;justify-content:space-between;align-items:center;gap:10px;margin:10px 0}
+  input[type=number]{padding:8px;font-size:1em;width:140px;border:1px solid #cfd8dc;border-radius:6px}
+  button{padding:10px 18px;font-size:1em;background:#1565c0;color:#fff;border:0;border-radius:6px;cursor:pointer;transition:.15s}
+  button:hover{background:#0d47a1}
+  .status{display:inline-block;padding:4px 14px;border-radius:14px;font-weight:700;font-size:.95em}
+  .on{background:#43a047;color:#fff}
+  .off{background:#9e9e9e;color:#fff}
+  .err{color:#c62828;font-size:.85em;margin-left:8px}
+  .hint{color:#6b7785;font-size:.8em;margin-top:6px}
+</style>
+</head>
+<body>
+<h1>ESP32 · Монитор</h1>
+
+<div class="card">
+  <div class="grid">
+    <div>
+      <div class="label">Температура</div>
+      <div class="value"><span id="temp">--</span> °C</div>
+    </div>
+    <div>
+      <div class="label">pH</div>
+      <div class="value"><span id="ph">--</span></div>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="row">
+    <span class="label">Насос</span>
+    <span id="pump" class="status off">--</span>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Настройки насоса</h2>
+  <div class="row">
+    <label>Длительность подачи, мс</label>
+    <input type="number" id="onTime" min="100" max="600000" step="100">
+  </div>
+  <div class="row">
+    <label>Период между подачами, мс</label>
+    <input type="number" id="period" min="1000" max="3600000" step="1000">
+  </div>
+  <div class="row">
+    <button onclick="saveSettings()">Применить</button>
+    <span id="msg"></span>
+  </div>
+  <div class="hint">Например: 5000 мс = 5 с, 180000 мс = 3 мин.</div>
+</div>
+
+<script>
+async function updateData(){
+  try{
+    const r = await fetch('/data', {cache:'no-store'});
+    const d = await r.json();
+    document.getElementById('temp').textContent =
+      (d.temp === -127 || d.temp < -100) ? 'Err' : d.temp.toFixed(1);
+    document.getElementById('ph').textContent = d.ph.toFixed(2);
+    const p = document.getElementById('pump');
+    p.textContent = d.pump ? 'ON' : 'OFF';
+    p.className = 'status ' + (d.pump ? 'on' : 'off');
+    if (document.activeElement.tagName !== 'INPUT'){
+      document.getElementById('onTime').value = d.onTime;
+      document.getElementById('period').value = d.period;
+    }
+  }catch(e){ /* тихо */ }
+}
+
+async function saveSettings(){
+  const onTime = document.getElementById('onTime').value;
+  const period = document.getElementById('period').value;
+  const msg = document.getElementById('msg');
+  msg.textContent = '';
+  try{
+    const r = await fetch('/set', {
+      method:'POST',
+      headers:{'Content-Type':'application/x-www-form-urlencoded'},
+      body:`onTime=${encodeURIComponent(onTime)}&period=${encodeURIComponent(period)}`
+    });
+    msg.textContent = r.ok ? '✓ Сохранено' : 'Ошибка';
+  }catch(e){ msg.textContent = 'Ошибка'; }
+  setTimeout(()=> msg.textContent = '', 2500);
+}
+
+updateData();
+setInterval(updateData, 2000);
+</script>
+</body>
+</html>
+)rawliteral";
+
+// ================= ОБРАБОТЧИКИ =================
+void handleRoot() {
+  server.send_P(200, "text/html; charset=utf-8", INDEX_HTML);
+}
+
+void handleData() {
+  String json = "{";
+  json += "\"temp\":" + String(currentTemp, 2);
+  json += ",\"ph\":" + String(currentPH, 2);
+  json += ",\"pump\":" + String(pumpOn ? "true" : "false");
+  json += ",\"onTime\":" + String(pumpOnTime);
+  json += ",\"period\":" + String(pumpPeriod);
+  json += "}";
+  server.send(200, "application/json", json);
+}
+
+void handleSet() {
+  if (server.hasArg("onTime")) pumpOnTime = server.arg("onTime").toInt();
+  if (server.hasArg("period")) pumpPeriod = server.arg("period").toInt();
+
+  if (pumpOnTime < 100)     pumpOnTime = 100;
+  if (pumpPeriod < 1000)    pumpPeriod = 1000;
+  if (pumpPeriod <= pumpOnTime) pumpPeriod = pumpOnTime + 1000;
+
+  prefs.putULong("onTime", pumpOnTime);
+  prefs.putULong("period", pumpPeriod);
+
+  server.send(200, "text/plain", "OK");
+}
+
+// ================= pH =================
+float readPH() {
+  long sum = 0;
+  for (int i = 0; i < 20; i++) sum += analogRead(PH_PIN);
+  float avg = sum / 20.0f;
+  float voltage = avg * 3.3f / 4095.0f;
+  float ph = 7.0f + (PH_NEUTRAL_VOLTAGE - voltage) / PH_VOLT_PER_UNIT;
+  if (ph < 0)  ph = 0;
+  if (ph > 14) ph = 14;
+  return ph;
+}
+
+// ================= DISPLAY =================
+void updateDisplay() {
+  display.clearDisplay();
+
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.print("Temp:");
+  display.setTextSize(2);
+  display.setCursor(48, 0);
+  if (currentTemp == DEVICE_DISCONNECTED_C || currentTemp < -100) {
+    display.print("Err");
+  } else {
+    display.print(currentTemp, 1);
+    display.setTextSize(1);
+    display.write(167);
+    display.setTextSize(2);
+    display.print("C");
+  }
+
+  display.setTextSize(1);
+  display.setCursor(0, 24);
+  display.print("pH:");
+  display.setTextSize(2);
+  display.setCursor(48, 24);
+  display.print(currentPH, 2);
+
+  display.setTextSize(1);
+  display.setCursor(0, 52);
+  display.print("Pump: ");
+  display.print(pumpOn ? "ON " : "OFF");
+  display.print("  ");
+  display.print(pumpOnTime / 1000.0f, 0);
+  display.print("s/");
+  display.print(pumpPeriod / 1000.0f, 0);
+  display.print("s");
+
+  display.display();
+}
+
+// ================= SETUP =================
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(PUMP_PIN, OUTPUT);
+  digitalWrite(PUMP_PIN, LOW);
+  lastPumpOn = millis();
+
+  analogReadResolution(12);
+  analogSetPinAttenuation(PH_PIN, ADC_11db);
+
+  sensors.begin();
+  sensors.begin();
+delay(100);
+int n = sensors.getDeviceCount();
+Serial.print("DS18B20 найдено: ");
+Serial.println(n);
+
+if (n == 0) {
+  Serial.println("!!! Датчик не обнаружен — проблема в железе");
+} else {
+  for (int i = 0; i < n; i++) {
+    DeviceAddress a;
+    if (sensors.getAddress(a, i)) {
+      Serial.print("Адрес: ");
+      for (int b = 0; b < 8; b++) {
+        if (a[b] < 16) Serial.print("0");
+        Serial.print(a[b], HEX);
+      }
+      Serial.println();
+    }
+  }
+}
+  sensors.setWaitForConversion(false);   // неблокирующий режим
+
+  if (!display.begin(0x3C, true)) {
+    Serial.println(F("SH110X allocation failed"));
+    for (;;);
+  }
+  display.clearDisplay();
+  display.setTextColor(SH110X_WHITE);
+  display.display();
+
+  // Загрузка настроек из NVS
+  prefs.begin("pump", false);
+  pumpOnTime = prefs.getULong("onTime", pumpOnTime);
+  pumpPeriod = prefs.getULong("period", pumpPeriod);
+
+  // Wi-Fi
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+  Serial.print("Wi-Fi");
+  unsigned long t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) {
+    delay(300); Serial.print(".");
+  }
+  Serial.println();
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("IP: "); Serial.println(WiFi.localIP());
+  } else {
+    Serial.println("Wi-Fi НЕ подключён");
+  }
+
+  server.on("/",     handleRoot);
+  server.on("/data", handleData);
+  server.on("/set",  HTTP_POST, handleSet);
+  server.begin();
+}
+
+// ================= LOOP =================
+void loop() {
+  server.handleClient();
+  unsigned long now = millis();
+
+  // ---- Насос ----
+  if (pumpOn) {
+    if (now - lastPumpOn >= pumpOnTime) {
+      digitalWrite(PUMP_PIN, LOW);
+      pumpOn = false;
+      lastPumpOn = now;
+    }
+  } else {
+    if (now - lastPumpOn >= pumpPeriod) {
+      digitalWrite(PUMP_PIN, HIGH);
+      pumpOn = true;
+      lastPumpOn = now;
+    }
+  }
+
+  // ---- Неблокирующее чтение температуры ----
+  if (!tempPending && (now - lastTempRequest >= TEMP_INTERVAL)) {
+    sensors.requestTemperatures();
+    tempPending = true;
+    lastTempRequest = now;
+  }
+  if (tempPending && (now - lastTempRequest >= TEMP_CONV_TIME)) {
+    currentTemp = sensors.getTempCByIndex(0);
+    currentPH   = readPH();
+    tempPending = false;
+  }
+
+  // ---- Дисплей ----
+  if (now - lastDisplay >= DISPLAY_INTERVAL) {
+    lastDisplay = now;
+    updateDisplay();
+  }
+}
